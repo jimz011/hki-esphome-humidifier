@@ -17,7 +17,13 @@ from homeassistant.const import (
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
 )
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import (
+    CALLBACK_TYPE,
+    Event,
+    EventStateChangedData,
+    HomeAssistant,
+    callback,
+)
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.restore_state import RestoreEntity
@@ -55,28 +61,42 @@ async def async_setup_entry(
             climate_id,
         )
 
+        # The handler must be a @callback so it runs on the event loop:
+        # async_add_entities is not thread-safe and fails with "loop is not the
+        # running loop" when called from an executor thread.
+        unsub: CALLBACK_TYPE | None = None
+
         @callback
-        def _on_climate_first_state(event) -> None:
-            new_state = event.data.get("new_state")
+        def _on_climate_first_state(event: Event[EventStateChangedData]) -> None:
+            nonlocal unsub
+            if unsub is None:
+                return  # already created
+            new_state = event.data["new_state"]
             if new_state is None or new_state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
                 return
             modes = new_state.attributes.get("fan_modes") or []
-            if modes:
-                async_add_entities(
-                    [HkiEsphomeFanModeSelect(hass, config, modes)],
-                    update_before_add=True,
-                )
-                # Unsubscribe after first successful creation
-                cancel()
+            if not modes:
+                return
+            # Unsubscribe after first successful creation
+            unsub()
+            unsub = None
+            async_add_entities(
+                [HkiEsphomeFanModeSelect(hass, config, modes)],
+                update_before_add=True,
+            )
 
-        cancel = hass.bus.async_listen(
-            "state_changed",
-            lambda event: (
-                _on_climate_first_state(event)
-                if event.data.get("entity_id") == climate_id
-                else None
-            ),
+        unsub = async_track_state_change_event(
+            hass, [climate_id], _on_climate_first_state
         )
+
+        @callback
+        def _cancel_listener() -> None:
+            nonlocal unsub
+            if unsub is not None:
+                unsub()
+                unsub = None
+
+        entry.async_on_unload(_cancel_listener)
 
 
 class HkiEsphomeFanModeSelect(SelectEntity, RestoreEntity):
